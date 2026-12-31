@@ -61,9 +61,10 @@ std::string vmessLinkConstruct(const std::string &remarks, const std::string &ad
     return sb.GetString();
 }
 
-std::string vlessLinkConstruct(const Proxy &node)
+std::string vlessLinkConstruct(const Proxy &node, tribool scv = tribool())
 {
-    std::string url = "vless://" + node.UserId + "@" + node.Hostname + ":" + std::to_string(node.Port);
+    std::string server = isIPv6(node.Hostname) ? "[" + node.Hostname + "]" : node.Hostname;
+    std::string url = "vless://" + node.UserId + "@" + server + ":" + std::to_string(node.Port);
     std::vector<std::string> params;
 
     // 传输协议
@@ -73,28 +74,25 @@ std::string vlessLinkConstruct(const Proxy &node)
     // 安全类型
     std::string security = "none";
     if(node.TLSSecure)
-    {
-        if(!node.PublicKey.empty())
-            security = "reality";
-        else if(!node.Flow.empty())
-            security = "xtls";
-        else
-            security = "tls";
-    }
+        security = node.PublicKey.empty() ? "tls" : "reality";
     if(security != "none")
         params.push_back("security=" + security);
+    scv.define(node.AllowInsecure);
+    if(!scv.is_undef())
+        params.push_back(std::string("allowInsecure=") + (scv.get() ? "1" : "0"));
 
     // Flow
     if(!node.Flow.empty())
         params.push_back("flow=" + urlEncode(node.Flow));
 
-    // SNI
-    if(!node.ServerName.empty())
-        params.push_back("sni=" + urlEncode(node.ServerName));
-
-    // Fingerprint
-    if(!node.Fingerprint.empty())
-        params.push_back("fp=" + urlEncode(node.Fingerprint));
+    // SNI & Fingerprint (TLS/Reality)
+    if(security != "none")
+    {
+        if(!node.ServerName.empty())
+            params.push_back("sni=" + urlEncode(node.ServerName));
+        if(!node.Fingerprint.empty())
+            params.push_back("fp=" + urlEncode(node.Fingerprint));
+    }
 
     // Reality 参数
     if(!node.PublicKey.empty())
@@ -494,6 +492,12 @@ void proxyToClash(std::vector<Proxy> &nodes, YAML::Node &yamlnode, const ProxyGr
                     singleproxy["grpc-opts"]["grpc-service-name"] = x.Path;
                 break;
             case "http"_hash:
+                singleproxy["network"] = "http";
+                singleproxy["http-opts"]["method"] = "GET";
+                singleproxy["http-opts"]["path"].push_back(x.Path);
+                if(!x.Host.empty())
+                    singleproxy["http-opts"]["headers"]["Host"].push_back(x.Host);
+                break;
             case "h2"_hash:
                 singleproxy["network"] = "h2";
                 singleproxy["h2-opts"]["path"] = x.Path;
@@ -589,20 +593,22 @@ void proxyToClash(std::vector<Proxy> &nodes, YAML::Node &yamlnode, const ProxyGr
             }
             break;
         case ProxyType::Snell:
-            if(x.SnellVersion >= 4)
-                continue;
             singleproxy["type"] = "snell";
             singleproxy["psk"] = x.Password;
             if(x.SnellVersion != 0)
                 singleproxy["version"] = x.SnellVersion;
+            if(!x.SnellReuse.is_undef())
+                singleproxy["reuse"] = x.SnellReuse.get();
             if(!x.OBFS.empty())
             {
                 singleproxy["obfs-opts"]["mode"] = x.OBFS;
                 if(!x.Host.empty())
                     singleproxy["obfs-opts"]["host"] = x.Host;
+                if(!x.OBFSUri.empty())
+                    singleproxy["obfs-opts"]["uri"] = x.OBFSUri;
             }
             if(std::all_of(x.Password.begin(), x.Password.end(), ::isdigit) && !x.Password.empty())
-                singleproxy["password"].SetTag("str");
+                singleproxy["psk"].SetTag("str");
             break;
         case ProxyType::WireGuard:
             singleproxy["type"] = "wireguard";
@@ -1004,7 +1010,53 @@ std::string proxyToSurge(std::vector<Proxy> &nodes, const std::string &base_conf
                 proxy += ", skip-cert-verify=" + scv.get_str();
             break;
         case ProxyType::VLESS:
-            continue; // VLESS only exported for Clash/Clash.Meta
+            if(surge_ver < 6)
+                continue;
+            switch(hash_(transproto))
+            {
+            case ""_hash:
+            case "tcp"_hash:
+            case "ws"_hash:
+            case "grpc"_hash:
+                break;
+            default:
+                continue;
+            }
+            proxy = "vless, " + hostname + ", " + port + ", username=" + id;
+            if(!x.Flow.empty())
+                proxy += ", flow=" + x.Flow;
+            if(!x.PublicKey.empty())
+            {
+                proxy += ", reality-public-key=" + x.PublicKey;
+                if(!x.ShortId.empty())
+                    proxy += ", reality-short-id=" + x.ShortId;
+            }
+            else if(tlssecure)
+                proxy += ", tls=true";
+            if(tlssecure || !x.PublicKey.empty())
+            {
+                if(!sni.empty())
+                    proxy += ", sni=" + sni;
+                if(!x.Fingerprint.empty())
+                    proxy += ", client-fingerprint=" + x.Fingerprint;
+            }
+            if(transproto == "ws")
+            {
+                proxy += ", ws=true";
+                if(!path.empty())
+                    proxy += ", ws-path=" + path;
+                if(!host.empty())
+                    proxy += ", ws-headers=Host:" + host;
+            }
+            else if(transproto == "grpc")
+            {
+                proxy += ", grpc=true";
+                if(!path.empty())
+                    proxy += ", grpc-service-name=" + path;
+            }
+            if(!scv.is_undef())
+                proxy += ", skip-cert-verify=" + scv.get_str();
+            break;
         case ProxyType::ShadowsocksR:
             if(ext.surge_ssr_path.empty() || surge_ver < 2)
                 continue;
@@ -1287,7 +1339,10 @@ std::string proxyToSingle(std::vector<Proxy> &nodes, int types, extra_settings &
             proxyStr = "vmess://" + base64Encode(vmessLinkConstruct(remark, hostname, port, faketype, id, aid, transproto, path, host, tlssecure ? "tls" : ""));
             break;
         case ProxyType::VLESS:
-            continue; // VLESS only exported for Clash/Clash.Meta
+            if(!vmess)
+                continue;
+            proxyStr = vlessLinkConstruct(x, ext.skip_cert_verify);
+            break;
         case ProxyType::Trojan:
             if(!trojan)
                 continue;
@@ -2536,7 +2591,7 @@ void proxyToSingBox(std::vector<Proxy> &nodes, rapidjson::Document &json, std::v
                 break;
             }
             case ProxyType::VLESS:
-                continue; // VLESS only exported for Clash/Clash.Meta
+                continue; // VLESS not exported to SingBox here
             case ProxyType::Trojan:
             {
                 addSingBoxCommonMembers(proxy, x, "trojan", allocator);

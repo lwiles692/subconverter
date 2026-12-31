@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <cctype>
 #include <string>
 #include <map>
 
@@ -70,7 +72,8 @@ void vlessConstruct(Proxy &node, const std::string &group, const std::string &re
     node.EncryptMethod = "none";
     node.TransferProtocol = net.empty() ? "tcp" : net;
     node.Flow = flow;
-    node.ServerName = sni.empty() ? host : sni;
+    node.TLSSecure = (security == "tls" || security == "xtls" || security == "reality");
+    node.ServerName = (sni.empty() && node.TLSSecure && net != "quic") ? trim(host) : trim(sni);
     node.Fingerprint = fp;
     node.PublicKey = pbk;
     node.ShortId = sid;
@@ -83,10 +86,9 @@ void vlessConstruct(Proxy &node, const std::string &group, const std::string &re
     else
     {
         node.Host = (host.empty() && !isIPv4(add) && !isIPv6(add)) ? add.data() : trim(host);
-        node.Path = path.empty() ? "/" : trim(path);
+        node.Path = (path.empty() && net != "grpc") ? "/" : trim(path);
     }
     node.FakeType = type;
-    node.TLSSecure = (security == "tls" || security == "xtls" || security == "reality");
 }
 
 void ssrConstruct(Proxy &node, const std::string &group, const std::string &remarks, const std::string &server, const std::string &port, const std::string &protocol, const std::string &method, const std::string &obfs, const std::string &password, const std::string &obfsparam, const std::string &protoparam, tribool udp, tribool tfo, tribool scv,const std::string& underlying_proxy)
@@ -372,6 +374,7 @@ void explodeVmess(std::string vmess, Proxy &node)
 void explodeVless(std::string vless, Proxy &node)
 {
     std::string remarks, add, port, id, flow, net, type, path, host, security, sni, fp, pbk, sid;
+    tribool scv;
     std::string url = regReplace(vless, "vless://", "");
 
     // 提取 remarks (fragment)
@@ -397,14 +400,32 @@ void explodeVless(std::string vless, Proxy &node)
         return;
 
     id = url.substr(0, at_pos);
-    std::string server_port = url.substr(at_pos + 1);
+    std::string server_port = trim(url.substr(at_pos + 1));
+    while(!server_port.empty() && server_port.back() == '/')
+        server_port.pop_back();
 
-    size_t colon_pos = server_port.rfind(':');
-    if(colon_pos == std::string::npos)
+    if(!server_port.empty() && server_port.front() == '[')
+    {
+        size_t bracket_pos = server_port.find(']');
+        if(bracket_pos == std::string::npos || bracket_pos + 1 >= server_port.size() || server_port[bracket_pos + 1] != ':')
+            return;
+        add = trim(server_port.substr(1, bracket_pos - 1));
+        port = trim(server_port.substr(bracket_pos + 2));
+    }
+    else
+    {
+        size_t colon_pos = server_port.rfind(':');
+        if(colon_pos == std::string::npos)
+            return;
+        add = trim(server_port.substr(0, colon_pos));
+        port = trim(server_port.substr(colon_pos + 1));
+    }
+
+    if(add.empty() || port.empty() || !std::all_of(port.begin(), port.end(), [](unsigned char c) { return std::isdigit(c); }))
         return;
-
-    add = server_port.substr(0, colon_pos);
-    port = server_port.substr(colon_pos + 1);
+    int port_num = to_int(port, 0);
+    if(port_num <= 0 || port_num > 65535)
+        return;
 
     // 解析查询参数
     std::map<std::string, std::string> params;
@@ -431,6 +452,10 @@ void explodeVless(std::string vless, Proxy &node)
     fp = params.count("fp") ? params["fp"] : "";
     pbk = params.count("pbk") ? params["pbk"] : "";
     sid = params.count("sid") ? params["sid"] : "";
+    if(params.count("allowInsecure"))
+        scv = params["allowInsecure"];
+    else if(params.count("insecure"))
+        scv = params["insecure"];
 
     // 传输协议相关参数
     if(net == "ws")
@@ -458,17 +483,70 @@ void explodeVless(std::string vless, Proxy &node)
         path = params.count("key") ? params["key"] : "";
     }
 
-    add = trim(add);
+    if(remarks.empty())
+        remarks = add + ":" + port;
 
-    vlessConstruct(node, V2RAY_DEFAULT_GROUP, remarks, add, port, id, flow, net, type, path, host, security, sni, fp, pbk, sid, tribool(), tribool(), tribool(), "");
+    vlessConstruct(node, V2RAY_DEFAULT_GROUP, remarks, add, port, id, flow, net, type, path, host, security, sni, fp, pbk, sid, tribool(), tribool(), scv, "");
+}
+
+static bool getVnext(const rapidjson::Value &nodejson, const rapidjson::Value *&vnext)
+{
+    if(!nodejson.IsObject() || !nodejson.HasMember("settings") || !nodejson["settings"].IsObject())
+        return false;
+    const auto &settings = nodejson["settings"];
+    if(!settings.HasMember("vnext") || !settings["vnext"].IsArray() || settings["vnext"].Size() == 0 || !settings["vnext"][0].IsObject())
+        return false;
+    vnext = &settings["vnext"][0];
+    return true;
+}
+
+static std::string getTcpHeaderValue(const rapidjson::Value &stream, const std::string &tcpset, std::string &type, std::string &host)
+{
+    type.clear();
+    if(!stream.HasMember(tcpset.data()) || !stream[tcpset.data()].IsObject())
+        return "";
+    const auto &tcps = stream[tcpset.data()];
+    if(!tcps.HasMember("header") || !tcps["header"].IsObject())
+        return "";
+    const auto &header = tcps["header"];
+    type = GetMember(header, "type");
+    if(type != "http" || !header.HasMember("request") || !header["request"].IsObject())
+        return "";
+
+    const auto &request = header["request"];
+    std::string path;
+    if(request.HasMember("path"))
+    {
+        const auto &p = request["path"];
+        if(p.IsArray())
+        {
+            if(p.Size())
+                p[0] >> path;
+        }
+        else
+            p >> path;
+    }
+    if(request.HasMember("headers") && request["headers"].IsObject())
+    {
+        const auto &headers = request["headers"];
+        if(headers.HasMember("Host"))
+        {
+            const auto &h = headers["Host"];
+            if(h.IsArray())
+            {
+                if(h.Size())
+                    h[0] >> host;
+            }
+            else
+                h >> host;
+        }
+    }
+    return path;
 }
 
 void explodeVlessConf(std::string content, std::vector<Proxy> &nodes)
 {
     Document json;
-    rapidjson::Value nodejson, settings;
-    std::string group, ps, add, port, type, id, flow, net, path, host, security, sni, fp, pbk, sid;
-    tribool udp, tfo, scv;
     uint32_t index = nodes.size();
     std::string streamset = "streamSettings", tcpset = "tcpSettings", wsset = "wsSettings", grpcset = "grpcSettings";
     regGetMatch(content, "((?i)streamsettings)", 2, 0, &streamset);
@@ -477,131 +555,93 @@ void explodeVlessConf(std::string content, std::vector<Proxy> &nodes)
     regGetMatch(content, "((?i)grpcsettings)", 2, 0, &grpcset);
 
     json.Parse(content.data());
-    if(json.HasParseError() || !json.IsObject())
+    if(json.HasParseError() || !json.IsObject() || !json.HasMember("outbounds") || !json["outbounds"].IsArray())
         return;
 
-    try
+    const auto &outbounds = json["outbounds"];
+    for(SizeType i = 0; i < outbounds.Size(); i++)
     {
-        if(json.HasMember("outbounds")) //single config
+        const auto &nodejson = outbounds[i];
+        if(GetMember(nodejson, "protocol") != "vless")
+            continue;
+
+        const rapidjson::Value *vnext;
+        if(!getVnext(nodejson, vnext))
+            continue;
+
+        std::string add = trimOf(trimOf(GetMember(*vnext, "address"), '['), ']');
+        std::string port = GetMember(*vnext, "port");
+        if(add.empty() || port.empty() || port == "0")
+            continue;
+
+        std::string id, flow;
+        if(vnext->HasMember("users") && (*vnext)["users"].IsArray() && (*vnext)["users"].Size())
         {
-            for(uint32_t i = 0; i < json["outbounds"].Size(); i++)
-            {
-                nodejson = json["outbounds"][i];
-                std::string protocol = GetMember(nodejson, "protocol");
-
-                if(protocol != "vless")
-                    continue;
-
-                if(!nodejson.HasMember("settings") || !nodejson["settings"].HasMember("vnext") || nodejson["settings"]["vnext"].Size() == 0)
-                    continue;
-
-                Proxy node;
-                add = GetMember(nodejson["settings"]["vnext"][0], "address");
-                port = GetMember(nodejson["settings"]["vnext"][0], "port");
-                if(port == "0")
-                    continue;
-
-                if(nodejson["settings"]["vnext"][0]["users"].Size())
-                {
-                    id = GetMember(nodejson["settings"]["vnext"][0]["users"][0], "id");
-                    flow = GetMember(nodejson["settings"]["vnext"][0]["users"][0], "flow");
-                }
-
-                if(nodejson.HasMember(streamset.data()))
-                {
-                    net = GetMember(nodejson[streamset.data()], "network");
-                    security = GetMember(nodejson[streamset.data()], "security");
-
-                    // WebSocket
-                    if(net == "ws")
-                    {
-                        if(nodejson[streamset.data()].HasMember(wsset.data()))
-                            settings = nodejson[streamset.data()][wsset.data()];
-                        else
-                            settings.RemoveAllMembers();
-                        path = GetMember(settings, "path");
-                        if(settings.HasMember("headers"))
-                        {
-                            host = GetMember(settings["headers"], "Host");
-                        }
-                    }
-                    // gRPC
-                    else if(net == "grpc")
-                    {
-                        if(nodejson[streamset.data()].HasMember(grpcset.data()))
-                            settings = nodejson[streamset.data()][grpcset.data()];
-                        else
-                            settings.RemoveAllMembers();
-                        path = GetMember(settings, "serviceName");
-                    }
-                    // TCP
-                    else if(net == "tcp")
-                    {
-                        if(nodejson[streamset.data()].HasMember(tcpset.data()))
-                            settings = nodejson[streamset.data()][tcpset.data()];
-                        else
-                            settings.RemoveAllMembers();
-                        if(settings.IsObject() && settings.HasMember("header"))
-                        {
-                            type = GetMember(settings["header"], "type");
-                            if(type == "http")
-                            {
-                                if(settings["header"].HasMember("request"))
-                                {
-                                    if(settings["header"]["request"].HasMember("path") && settings["header"]["request"]["path"].Size())
-                                        settings["header"]["request"]["path"][0] >> path;
-                                    if(settings["header"]["request"].HasMember("headers"))
-                                    {
-                                        host = GetMember(settings["header"]["request"]["headers"], "Host");
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // TLS/XTLS/Reality settings
-                    if(security == "tls" && nodejson[streamset.data()].HasMember("tlsSettings"))
-                    {
-                        const auto& tlsSettings = nodejson[streamset.data()]["tlsSettings"];
-                        sni = GetMember(tlsSettings, "serverName");
-                        fp = GetMember(tlsSettings, "fingerprint");
-                    }
-                    else if(security == "xtls" && nodejson[streamset.data()].HasMember("xtlsSettings"))
-                    {
-                        const auto& xtlsSettings = nodejson[streamset.data()]["xtlsSettings"];
-                        sni = GetMember(xtlsSettings, "serverName");
-                        fp = GetMember(xtlsSettings, "fingerprint");
-                    }
-                    else if(security == "reality" && nodejson[streamset.data()].HasMember("realitySettings"))
-                    {
-                        const auto& realitySettings = nodejson[streamset.data()]["realitySettings"];
-                        sni = GetMember(realitySettings, "serverName");
-                        fp = GetMember(realitySettings, "fingerprint");
-                        pbk = GetMember(realitySettings, "publicKey");
-                        if(realitySettings.HasMember("shortId") && realitySettings["shortId"].IsString())
-                            sid = realitySettings["shortId"].GetString();
-                    }
-                }
-
-                ps = add + ":" + port;
-                vlessConstruct(node, V2RAY_DEFAULT_GROUP, ps, add, port, id, flow, net, type, path, host, security, sni, fp, pbk, sid, udp, tfo, scv, "");
-                node.Id = index;
-                nodes.emplace_back(std::move(node));
-                index++;
-            }
-            return;
+            id = GetMember((*vnext)["users"][0], "id");
+            flow = GetMember((*vnext)["users"][0], "flow");
         }
-    }
-    catch(std::exception & e)
-    {
-        throw;
+
+        std::string type, net = "tcp", path, host, security = "none", sni, fp, pbk, sid;
+        if(nodejson.HasMember(streamset.data()) && nodejson[streamset.data()].IsObject())
+        {
+            const auto &stream = nodejson[streamset.data()];
+            net = GetMember(stream, "network");
+            security = GetMember(stream, "security");
+            if(net.empty())
+                net = "tcp";
+            if(security.empty())
+                security = "none";
+
+            if(net == "ws")
+            {
+                if(stream.HasMember(wsset.data()) && stream[wsset.data()].IsObject())
+                {
+                    const auto &ws = stream[wsset.data()];
+                    path = GetMember(ws, "path");
+                    if(ws.HasMember("headers") && ws["headers"].IsObject())
+                        host = GetMember(ws["headers"], "Host");
+                }
+            }
+            else if(net == "grpc")
+            {
+                if(stream.HasMember(grpcset.data()) && stream[grpcset.data()].IsObject())
+                    path = GetMember(stream[grpcset.data()], "serviceName");
+            }
+            else if(net == "tcp")
+                path = getTcpHeaderValue(stream, tcpset, type, host);
+
+            if(security == "tls" && stream.HasMember("tlsSettings") && stream["tlsSettings"].IsObject())
+            {
+                const auto& tlsSettings = stream["tlsSettings"];
+                sni = GetMember(tlsSettings, "serverName");
+                fp = GetMember(tlsSettings, "fingerprint");
+            }
+            else if(security == "xtls" && stream.HasMember("xtlsSettings") && stream["xtlsSettings"].IsObject())
+            {
+                const auto& xtlsSettings = stream["xtlsSettings"];
+                sni = GetMember(xtlsSettings, "serverName");
+                fp = GetMember(xtlsSettings, "fingerprint");
+            }
+            else if(security == "reality" && stream.HasMember("realitySettings") && stream["realitySettings"].IsObject())
+            {
+                const auto& realitySettings = stream["realitySettings"];
+                sni = GetMember(realitySettings, "serverName");
+                fp = GetMember(realitySettings, "fingerprint");
+                pbk = GetMember(realitySettings, "publicKey");
+                sid = GetMember(realitySettings, "shortId");
+            }
+        }
+
+        Proxy node;
+        vlessConstruct(node, V2RAY_DEFAULT_GROUP, add + ":" + port, add, port, id, flow, net, type, path, host, security, sni, fp, pbk, sid, tribool(), tribool(), tribool(), "");
+        node.Id = index++;
+        nodes.emplace_back(std::move(node));
     }
 }
 
 void explodeVmessConf(std::string content, std::vector<Proxy> &nodes)
 {
     Document json;
-    rapidjson::Value nodejson, settings;
     std::string group, ps, add, port, type, id, aid, net, path, host, edge, tls, cipher, subid, sni;
     tribool udp, tfo, scv;
     int configType;
@@ -620,60 +660,54 @@ void explodeVmessConf(std::string content, std::vector<Proxy> &nodes)
     {
         if(json.HasMember("outbounds")) //single config
         {
-            if(json["outbounds"].Size() > 0 && json["outbounds"][0].HasMember("settings") && json["outbounds"][0]["settings"].HasMember("vnext") && json["outbounds"][0]["settings"]["vnext"].Size() > 0)
+            if(!json["outbounds"].IsArray())
+                return;
+            for(SizeType i = 0; i < json["outbounds"].Size(); i++)
             {
+                const rapidjson::Value &nodejson = json["outbounds"][i];
+                if(GetMember(nodejson, "protocol") != "vmess")
+                    continue;
+
+                const rapidjson::Value *vnext;
+                if(!getVnext(nodejson, vnext))
+                    continue;
+
+                std::string add = trimOf(trimOf(GetMember(*vnext, "address"), '['), ']');
+                std::string port = GetMember(*vnext, "port");
+                if(add.empty() || port.empty() || port == "0")
+                    continue;
+
+                std::string id, aid, cipher, type, net = "tcp", path, host, edge, tls;
+                if(vnext->HasMember("users") && (*vnext)["users"].IsArray() && (*vnext)["users"].Size())
+                {
+                    id = GetMember((*vnext)["users"][0], "id");
+                    aid = GetMember((*vnext)["users"][0], "alterId");
+                    cipher = GetMember((*vnext)["users"][0], "security");
+                }
+                if(nodejson.HasMember(streamset.data()) && nodejson[streamset.data()].IsObject())
+                {
+                    const auto &stream = nodejson[streamset.data()];
+                    net = GetMember(stream, "network");
+                    if(net.empty())
+                        net = "tcp";
+                    tls = GetMember(stream, "security");
+                    if(net == "ws" && stream.HasMember(wsset.data()) && stream[wsset.data()].IsObject())
+                    {
+                        const auto &ws = stream[wsset.data()];
+                        path = GetMember(ws, "path");
+                        if(ws.HasMember("headers") && ws["headers"].IsObject())
+                        {
+                            host = GetMember(ws["headers"], "Host");
+                            edge = GetMember(ws["headers"], "Edge");
+                        }
+                    }
+                    else if(net == "tcp")
+                        path = getTcpHeaderValue(stream, tcpset, type, host);
+                }
+
                 Proxy node;
-                nodejson = json["outbounds"][0];
-                add = GetMember(nodejson["settings"]["vnext"][0], "address");
-                port = GetMember(nodejson["settings"]["vnext"][0], "port");
-                if(port == "0")
-                    return;
-                if(nodejson["settings"]["vnext"][0]["users"].Size())
-                {
-                    id = GetMember(nodejson["settings"]["vnext"][0]["users"][0], "id");
-                    aid = GetMember(nodejson["settings"]["vnext"][0]["users"][0], "alterId");
-                    cipher = GetMember(nodejson["settings"]["vnext"][0]["users"][0], "security");
-                }
-                if(nodejson.HasMember(streamset.data()))
-                {
-                    net = GetMember(nodejson[streamset.data()], "network");
-                    tls = GetMember(nodejson[streamset.data()], "security");
-                    if(net == "ws")
-                    {
-                        if(nodejson[streamset.data()].HasMember(wsset.data()))
-                            settings = nodejson[streamset.data()][wsset.data()];
-                        else
-                            settings.RemoveAllMembers();
-                        path = GetMember(settings, "path");
-                        if(settings.HasMember("headers"))
-                        {
-                            host = GetMember(settings["headers"], "Host");
-                            edge = GetMember(settings["headers"], "Edge");
-                        }
-                    }
-                    if(nodejson[streamset.data()].HasMember(tcpset.data()))
-                        settings = nodejson[streamset.data()][tcpset.data()];
-                    else
-                        settings.RemoveAllMembers();
-                    if(settings.IsObject() && settings.HasMember("header"))
-                    {
-                        type = GetMember(settings["header"], "type");
-                        if(type == "http")
-                        {
-                            if(settings["header"].HasMember("request"))
-                            {
-                                if(settings["header"]["request"].HasMember("path") && settings["header"]["request"]["path"].Size())
-                                    settings["header"]["request"]["path"][0] >> path;
-                                if(settings["header"]["request"].HasMember("headers"))
-                                {
-                                    host = GetMember(settings["header"]["request"]["headers"], "Host");
-                                    edge = GetMember(settings["header"]["request"]["headers"], "Edge");
-                                }
-                            }
-                        }
-                    }
-                }
-                vmessConstruct(node, V2RAY_DEFAULT_GROUP, add + ":" + port, add, port, type, id, aid, net, cipher, path, host, edge, tls, "", udp, tfo, scv);
+                vmessConstruct(node, V2RAY_DEFAULT_GROUP, add + ":" + port, add, port, type, id, aid, net, cipher, path, host, edge, tls, "", tribool(), tribool(), tribool());
+                node.Id = index++;
                 nodes.emplace_back(std::move(node));
             }
             return;
@@ -1653,6 +1687,8 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes)
         case "vless"_hash:
         {
             group = V2RAY_DEFAULT_GROUP;
+            path.clear();
+            host.clear();
             std::string flow, fp, pbk, sid, security;
 
             singleproxy["uuid"] >>= id;
@@ -1689,7 +1725,7 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes)
 
             // TLS 和 Reality 配置
             tls = safe_as<std::string>(singleproxy["tls"]) == "true" ? "tls" : "";
-            if(singleproxy["reality-opts"].IsDefined())
+            if(singleproxy["reality-opts"].IsDefined() && singleproxy["reality-opts"].IsMap())
             {
                 singleproxy["reality-opts"]["public-key"] >>= pbk;
                 singleproxy["reality-opts"]["short-id"] >>= sid;
@@ -2243,26 +2279,29 @@ bool explodeSurge(std::string surge, std::vector<Proxy> &nodes)
 
             vmessConstruct(node, V2RAY_DEFAULT_GROUP, remarks, server, port, "", id, aead, net, method, path, host, edge, tls, "", udp, tfo, scv, tls13);
             break;
-        case "vless"_hash: //surge 5 style vless proxy
+        case "vless"_hash: //surge style vless proxy
         {
             server = trim(configs[1]);
             port = trim(configs[2]);
             if(port == "0")
                 continue;
 
-            std::string flow, sni, fp, pbk, sid, security = "none";
+            std::string flow, sni, fp, pbk, sid, security = "none", vnet = "tcp";
 
             for(i = 3; i < configs.size(); i++)
             {
-                vArray = split(configs[i], "=");
-                if(vArray.size() != 2)
+                size_t eq_pos = configs[i].find('=');
+                if(eq_pos == std::string::npos)
                     continue;
-                itemName = trim(vArray[0]);
-                itemVal = trim(vArray[1]);
+                itemName = trim(configs[i].substr(0, eq_pos));
+                itemVal = trim(configs[i].substr(eq_pos + 1));
                 switch(hash_(itemName))
                 {
                 case "username"_hash:
                     id = itemVal;
+                    break;
+                case "flow"_hash:
+                    flow = itemVal;
                     break;
                 case "tls"_hash:
                     if(itemVal == "true")
@@ -2270,6 +2309,48 @@ bool explodeSurge(std::string surge, std::vector<Proxy> &nodes)
                     break;
                 case "sni"_hash:
                     sni = itemVal;
+                    break;
+                case "reality-public-key"_hash:
+                    pbk = itemVal;
+                    break;
+                case "reality-short-id"_hash:
+                    sid = itemVal;
+                    break;
+                case "client-fingerprint"_hash:
+                    fp = itemVal;
+                    break;
+                case "ws"_hash:
+                    if(itemVal == "true")
+                        vnet = "ws";
+                    else if(vnet == "ws")
+                        vnet = "tcp";
+                    break;
+                case "grpc"_hash:
+                    if(itemVal == "true")
+                        vnet = "grpc";
+                    break;
+                case "ws-path"_hash:
+                    path = itemVal;
+                    break;
+                case "grpc-service-name"_hash:
+                    path = itemVal;
+                    break;
+                case "obfs-host"_hash:
+                    host = itemVal;
+                    break;
+                case "ws-headers"_hash:
+                    headers = split(trimQuote(itemVal), "|");
+                    for(auto &y : headers)
+                    {
+                        std::string trimmed_header = trim(y);
+                        size_t colon_pos = trimmed_header.find(':');
+                        if(colon_pos != std::string::npos)
+                        {
+                            std::string header_key = trim(trimQuote(trimmed_header.substr(0, colon_pos)));
+                            if(regMatch(header_key, "(?i)host"))
+                                host = trim(trimQuote(trimmed_header.substr(colon_pos + 1)));
+                        }
+                    }
                     break;
                 case "udp-relay"_hash:
                     udp = itemVal;
@@ -2285,7 +2366,12 @@ bool explodeSurge(std::string surge, std::vector<Proxy> &nodes)
                 }
             }
 
-            vlessConstruct(node, V2RAY_DEFAULT_GROUP, remarks, server, port, id, flow, "tcp", "", "", sni, security, sni, fp, pbk, sid, udp, tfo, scv, "");
+            if(!pbk.empty())
+                security = "reality";
+            if(remarks.empty())
+                remarks = server + ":" + port;
+
+            vlessConstruct(node, V2RAY_DEFAULT_GROUP, remarks, server, port, id, flow, vnet, "", path, host, security, sni, fp, pbk, sid, udp, tfo, scv, "");
             break;
         }
         case "http"_hash: //http proxy
@@ -2362,11 +2448,11 @@ bool explodeSurge(std::string surge, std::vector<Proxy> &nodes)
 
             for(i = 3; i < configs.size(); i++)
             {
-                vArray = split(configs[i], "=");
-                if(vArray.size() != 2)
+                size_t eq_pos = configs[i].find('=');
+                if(eq_pos == std::string::npos)
                     continue;
-                itemName = trim(vArray[0]);
-                itemVal = trim(vArray[1]);
+                itemName = trim(configs[i].substr(0, eq_pos));
+                itemVal = trim(configs[i].substr(eq_pos + 1));
                 switch(hash_(itemName))
                 {
                 case "psk"_hash:
@@ -3018,7 +3104,7 @@ void explodeSub(std::string sub, std::vector<Proxy> &nodes)
     if(!processed)
     {
         sub = urlSafeBase64Decode(sub);
-        if(regFind(sub, "(vmess|vless|shadowsocks|http|trojan)\\s*?="))
+        if(regFind(sub, "(vmess|vless|snell|shadowsocks|http|trojan)\\s*?=") || regFind(sub, "=\\s*(vmess|vless|snell|ss|http|https|socks5|trojan|wireguard|anytls)\\s*,"))
         {
             if(explodeSurge(sub, nodes))
                 return;

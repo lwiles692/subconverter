@@ -112,6 +112,9 @@ namespace qjs
             JS_DefinePropertyValueStr(ctx, obj, "OBFS", JS_NewString(ctx, n.OBFS), JS_PROP_C_W_E);
             JS_DefinePropertyValueStr(ctx, obj, "OBFSParam", JS_NewString(ctx, n.OBFSParam), JS_PROP_C_W_E);
             JS_DefinePropertyValueStr(ctx, obj, "UserId", JS_NewString(ctx, n.UserId), JS_PROP_C_W_E);
+            JS_DefinePropertyValueStr(ctx, obj, "Flow", JS_NewString(ctx, n.Flow), JS_PROP_C_W_E);
+            JS_DefinePropertyValueStr(ctx, obj, "ShortId", JS_NewString(ctx, n.ShortId), JS_PROP_C_W_E);
+            JS_DefinePropertyValueStr(ctx, obj, "Fingerprint", JS_NewString(ctx, n.Fingerprint), JS_PROP_C_W_E);
 
             JS_DefinePropertyValueStr(ctx, obj, "AlterId", JS_NewInt32(ctx, n.AlterId), JS_PROP_C_W_E);
             JS_DefinePropertyValueStr(ctx, obj, "TransferProtocol", JS_NewString(ctx, n.TransferProtocol), JS_PROP_C_W_E);
@@ -170,6 +173,9 @@ namespace qjs
             node.OBFS = unwrap_free<std::string>(ctx, v, "OBFS");
             node.OBFSParam = unwrap_free<std::string>(ctx, v, "OBFSParam");
             node.UserId = unwrap_free<std::string>(ctx, v, "UserId");
+            node.Flow = unwrap_free<std::string>(ctx, v, "Flow");
+            node.ShortId = unwrap_free<std::string>(ctx, v, "ShortId");
+            node.Fingerprint = unwrap_free<std::string>(ctx, v, "Fingerprint");
             node.AlterId = unwrap_free<uint32_t>(ctx, v, "AlterId");
             node.TransferProtocol = unwrap_free<std::string>(ctx, v, "TransferProtocol");
             node.FakeType = unwrap_free<std::string>(ctx, v, "FakeType");
